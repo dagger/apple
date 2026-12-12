@@ -1,0 +1,163 @@
+"""
+Shared schemes keyed by the name Xcode displays.
+"""
+type XcodeSchemes @collection {
+  names: [String!]! @keys
+  let tool: Xcode!
+  let path: String!
+  let definitions: [[String!]!]!
+
+  """
+  Select a scheme by name.
+  """
+  scheme(name: String!): XcodeScheme! @get {
+    let definition = definitions.filter { s => s[0] == name }[0]!
+    XcodeScheme(name: name, tool: tool, path: path, plans: definition.dropFirst(1))
+  }
+}
+
+"""
+A shared Xcode scheme with its build and test actions.
+"""
+type XcodeScheme {
+  name: String!
+  let tool: Xcode!
+  let path: String!
+  let plans: [String!]!
+
+  """
+  Build this scheme for iOS Simulator and return the products.
+  """
+  products(ws: Workspace!): Directory! {
+    tool.buildProducts(
+      tool.source(ws),
+      path,
+      name,
+      "generic/platform=iOS Simulator",
+      "build",
+    )
+  }
+
+  """
+  Check that this scheme builds for iOS Simulator.
+  """
+  build(ws: Workspace!): Void @check {
+    products(ws).sync
+    null
+  }
+
+  """
+  Test plans by name. A scheme with inline tests has one default entry.
+  """
+  testPlans: XcodeTestPlans! {
+    XcodeTestPlans(
+      names: plans.map { plan => if (plan == "") { "default" } else { plan } },
+      scheme: self,
+    )
+  }
+
+  let compile(ws: Workspace!, plan: String!): Directory! {
+    let flags = if (plans[0] == "") { [] } else { ["-testPlan", plan] }
+    tool.buildProducts(
+      tool.source(ws),
+      path,
+      name,
+      "generic/platform=iOS Simulator",
+      "build-for-testing",
+      flags,
+    )
+  }
+}
+
+"""
+Test plans referenced by a shared scheme.
+"""
+type XcodeTestPlans @collection {
+  names: [String!]! @keys
+  let scheme: XcodeScheme!
+
+  """
+  Select a plan without the .xctestplan extension.
+  """
+  testPlan(name: String!): XcodeTestPlan! @get {
+    XcodeTestPlan(name: name, scheme: scheme)
+  }
+}
+
+"""
+An Xcode test plan. Each run uses the compiled tests for this plan.
+"""
+type XcodeTestPlan {
+  name: String!
+  let scheme: XcodeScheme!
+
+  """
+  Compile the tests and return the build products and .xctestrun file.
+  """
+  products(ws: Workspace!): Directory! { scheme.compile(ws, name) }
+
+  let runner(ws: Workspace!): MacContainer! {
+    scheme
+      .tool
+      .testWorkspace(products(ws))
+      .withFile("run_tests.py", Dagger.currentModule.source.file("run_tests.py"))
+  }
+
+  let spec(ws: Workspace!): String! {
+    let specs = products(ws).glob("*.xctestrun")
+    if (specs.length != 1) { raise "Expected one .xctestrun file for " + scheme.name + " / " + name }
+    specs[0]!
+  }
+
+  """
+  List the test identifiers Xcode finds in the compiled test plan.
+  """
+  identifiers(ws: Workspace!): [String!]! {
+    runner(ws)
+      .withExec(["/usr/bin/python3", "run_tests.py", "discover", spec(ws)])
+      .file("tests.txt")
+      .contents
+      .split("\n")
+      .map { line => line.trimSpace }
+      .filter { line => line != "" }
+      .uniq
+      .sort
+  }
+
+  let executions(ws: Workspace!, mode: String!): [MacContainer!]! {
+    let limit = scheme.tool.parallelism
+    if (limit < 1) { raise "Set parallelism to a positive number." }
+    let ids = identifiers(ws)
+    if (ids.length == 0) { raise "Xcode found no tests in " + scheme.name + " / " + name }
+    let starts = ids.takeFirst(limit)
+    let base = runner(ws)
+    let command = ["/usr/bin/python3", "run_tests.py", mode, spec(ws)]
+    starts.map { unused, i =>
+      let start = i * ids.length / starts.length
+      let end = (i + 1) * ids.length / starts.length
+      base.withExec(command + ids.dropFirst(start).takeFirst(end - start), noCache: true)
+    }
+  }
+
+  """
+  Run the plan on iPhone simulators. Fail if a test fails.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  test(ws: Workspace!): Void @check {
+    executions(ws, "check").{{sync}}
+    null
+  }
+
+  """
+  Run the plan again and keep each simulator's log, results, and attachments even on failure.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  reports(ws: Workspace!): Directory! {
+    let reports = executions(ws, "report").map { job => job.directory("report") }.{{sync}}
+    reports
+      .map { item, i => {{name: toString(i + 1), files: item.sync}} }
+      .reduce(Dagger.directory) { output, report =>
+        output.withDirectory(report.name, report.files)
+      }
+  }
+}

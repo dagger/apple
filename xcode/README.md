@@ -1,8 +1,8 @@
 # Xcode
 
-Run your iOS tests with `dagger check`. Dagger builds the tests once, reads
-the test list from Xcode, and runs two batches in parallel on separate iPhone
-simulators. Each batch is a Dagger check.
+Use the projects, workspaces, schemes, and test plans you already have in
+Xcode. Dagger exposes one build check per shared scheme and one test check
+per plan. It runs the tests in parallel on iPhone simulators.
 
 **Preview.** Use the [native Mac CLI and engine](#build-the-preview).
 The module needs a [Mac VM with Xcode and an iOS runtime](#set-up-the-mac).
@@ -10,56 +10,92 @@ The full simulator run still needs verification with Xcode 16.4.
 
 ## Test your project
 
-Run these commands in the directory that contains your `.xcworkspace` or
-`.xcodeproj`. Use a shared scheme with tests that run on an iOS simulator.
-Include the scheme and its test plan in version control.
+Run these commands from the source root. Commit your shared schemes and
+test plans. Use the exact Xcode version available on the Mac VM.
 
 ```sh
 dagger install github.com/dagger/apple/xcode@xcode-dev
 dagger module settings xcode xcode-version 16.4
+dagger check --xcode -l
 dagger check --xcode
 ```
 
-Use the exact Xcode version on your VM. If the tests fail, the check returns
-a nonzero exit code. Subsequent checks can reuse the compiled tests. They
-always run the selected tests again.
+Listing checks reads the project files and shared schemes without starting
+a Mac. Running the checks requires a Mac. A failed build or test returns a
+nonzero exit code.
 
-Dagger selects a single workspace first, then a project if there is no
-workspace. It looks for one shared scheme and uses its default test plan.
-If you have several choices, set only the values you need.
+If you installed an earlier preview, remove `project`, `scheme`, and
+`testPlan` from `[modules.xcode.settings]` in `dagger.toml`. Run
+`dagger module update xcode` to refresh the branch in `dagger.lock`.
+
+## Select what to run
+
+Use paths relative to the source root. Use scheme and plan names as they
+appear in Xcode. Combine filters to select a plan when several schemes
+use the same name.
 
 ```sh
-dagger module settings xcode project MyApp.xcworkspace
-dagger module settings xcode scheme MyApp
-dagger module settings xcode test-plan Smoke
+dagger check --xcode-project=MyApp.xcodeproj
+dagger check --xcode-workspace=Apps.xcworkspace --xcode-scheme=MyApp
+dagger check --xcode-scheme=MyApp --xcode-test-plan=Smoke
+dagger check --xcode --check=build
+dagger check --xcode --check=test
 ```
 
-Use a path relative to the Dagger workspace root for `project`. Omit the
-`.xctestplan` extension from the plan name. To run one batch on one VM,
-use `dagger module settings xcode parallelism 1`.
+Dagger compiles each selected test plan with `build-for-testing`. It can
+reuse the compiled products on later runs. The selected tests always run
+again. A scheme with inline test targets has a plan named `default`. A
+build-only scheme has no test check.
+
+The default is two simulators per plan. To use one simulator per plan,
+run `dagger module settings xcode parallelism 1`.
+
+## Explore the project
+
+Standalone projects appear under `projects`. A project in a workspace
+appears under that workspace's `projects` and builds with its workspace
+dependencies. A scheme appears where it is shared. If the same name occurs
+twice in a workspace, the workspace definition takes precedence, then the
+first project in workspace order.
+
+```sh
+dagger api call xcode workspaces keys
+dagger api call xcode workspaces get --key=Apps.xcworkspace projects keys
+dagger api call xcode projects keys
+dagger api call xcode projects get --key=MyApp.xcodeproj schemes keys
+```
+
+Use `targets` to query Xcode on the Mac. For example, inspect a standalone
+project's targets and the resolved build settings for one target.
+
+```sh
+dagger api call xcode projects get --key=MyApp.xcodeproj targets keys
+dagger api call xcode projects get --key=MyApp.xcodeproj \
+  targets get --key=MyApp build-settings --configuration=Debug
+```
 
 ## Inspect a failure
 
-List the tests in the first batch. Then rerun that batch from an interactive
-terminal. If the command fails, `-i` opens a shell in the Mac workspace.
+Rerun the failing plan from an interactive terminal. If a Mac command
+fails, `-i` opens a shell in its working directory.
 
 ```sh
-dagger api call xcode batches get --key=1 identifiers
-dagger -i check --xcode-batch=1
+dagger -i check --xcode-scheme=MyApp --xcode-test-plan=Smoke
 ```
 
-Inspect `products/` and `report/xcodebuild.log` before you exit the shell.
+Inspect `products/` and `report/xcodebuild.log` after a test failure.
 To keep results, start a new run with `reports`. This command exports
 results even when tests fail. Use `dagger check` to enforce a passing result.
 
 ```sh
 results=$(mktemp -d)
-dagger api call xcode reports --output="$results"
+dagger api call xcode projects get --key=MyApp.xcodeproj \
+  schemes get --key=MyApp test-plans get --key=Smoke reports --output="$results"
 cat "$results"/*/cases.jsonl
 open "$results/1/Tests.xcresult"
 ```
 
-Each batch directory contains `exit-code` and `xcodebuild.log`. When Xcode
+Each simulator directory contains `exit-code` and `xcodebuild.log`. When Xcode
 produces a result bundle, Dagger extracts test outcomes to `cases.jsonl` and
 screenshots to `attachments/`. For extraction errors, read `xcresulttool.log`.
 
@@ -119,5 +155,7 @@ Xcode module.
 ```sh
 git clone --branch xcode-dev https://github.com/dagger/apple.git
 cd apple/examples/Counter
-dagger check --xcode
+dagger api call xcode projects get --key=Counter.xcodeproj schemes keys
+dagger check --xcode -l
+dagger check --xcode-scheme=Counter --xcode-test-plan=Counter
 ```

@@ -1,13 +1,10 @@
 """
-Build Xcode projects and run batches of compiled tests on a compatible Mac.
+Build Xcode schemes and run test plans on iOS simulators.
 """
 type Xcode {
   let xcodeVersion: String!
   let arch: String! = ""
   let macOSVersion: String! = ""
-  let project: String! = ""
-  let scheme: String! = ""
-  let testPlan: String! = ""
   let parallelism: Int! = 2
 
   new(
@@ -24,18 +21,6 @@ type Xcode {
     """
     macOSVersion: String! = "",
     """
-    Project or workspace path for iOS checks. Defaults to the workspace or project at the source root.
-    """
-    project: String! = "",
-    """
-    Shared scheme for iOS checks. Set this when the source contains several shared schemes.
-    """
-    scheme: String! = "",
-    """
-    Test plan name without its extension. Defaults to the plan selected in the scheme.
-    """
-    testPlan: String! = "",
-    """
     Maximum number of parallel iPhone simulators.
     """
     parallelism: Int! = 2,
@@ -43,9 +28,6 @@ type Xcode {
     self.xcodeVersion = xcodeVersion
     self.arch = arch
     self.macOSVersion = macOSVersion
-    self.project = project
-    self.scheme = scheme
-    self.testPlan = testPlan
     self.parallelism = parallelism
     self
   }
@@ -55,68 +37,59 @@ type Xcode {
   }
 
   """
-  Compile the shared scheme for iOS Simulator and return its test products.
+  Standalone projects by source path. Projects in a workspace are under that workspace.
   """
-  products(ws: Workspace!): Directory! {
-    let source = ws.directory(".", gitignore: true, exclude: [
-      ".git", ".dagger-xcode-build", "**/xcuserdata", "**/DerivedData", "**/*.xcresult",
-      "dagger.toml", "dagger.lock",
+  projects(ws: Workspace!): XcodeProjects! {
+    projectsFor(ws, "")
+  }
+
+  let projectsFor(ws: Workspace!, workspace: String!): XcodeProjects! {
+    let members = discover(ws).filter { entry => entry.workspace == workspace and entry.project != "" }
+    XcodeProjects(paths: members.map { entry => entry.project }, tool: self, workspace: workspace)
+  }
+
+  """
+  Xcode workspaces by source path. Excludes the internal workspace of each project.
+  """
+  workspaces(ws: Workspace!): XcodeWorkspaces! {
+    let roots = discover(ws).filter { entry => entry.project == "" }
+    XcodeWorkspaces(paths: roots.map { entry => entry.workspace }, tool: self)
+  }
+
+  let excludes: [String!]! {
+    [".git", ".dagger-xcode-build", "**/xcuserdata", "**/DerivedData", "**/*.xcresult", "dagger.toml", "dagger.lock"]
+  }
+
+  let source(ws: Workspace!): Directory! {
+    ws.directory(".", gitignore: true, exclude: excludes)
+  }
+
+  # Only the project metadata affects discovery. Listing checks needs no Mac.
+  let discover(ws: Workspace!): [{{workspace: String!, project: String!, schemes: [{{name: String!, plans: [String!]!}}!]!}}!]! {
+    let metadata = ws.directory(".", gitignore: true, exclude: excludes, include: [
+      "**/*.xcodeproj/project.pbxproj", "**/*.xcworkspace/contents.xcworkspacedata",
+      "**/xcshareddata/xcschemes/*.xcscheme",
     ])
-    let path = if (project != "") { project } else {
-      let workspaces = source.glob("*.xcworkspace/contents.xcworkspacedata")
-      if (workspaces.length > 0) {
-        single(workspaces, "workspace", "project").trimSuffix("/contents.xcworkspacedata")
-      } else {
-        single(source.glob("*.xcodeproj/project.pbxproj"), "project", "project").trimSuffix("/project.pbxproj")
-      }
-    }
-    let name = if (scheme != "") { scheme } else {
-      let schemes = source.glob("**/xcshareddata/xcschemes/*.xcscheme")
-      single(schemes, "shared scheme", "scheme").split("/").takeLast(1)[0]!.trimSuffix(".xcscheme")
-    }
-    let plan = if (testPlan == "") { [] } else { ["-testPlan", testPlan] }
-    buildProducts(
-      source,
-      path,
-      name,
-      "generic/platform=iOS Simulator",
-      "build-for-testing",
-      plan,
+    let output = Dagger
+      .container
+      .from("python:3.12-alpine")
+      .withFile("/discover.py", Dagger.currentModule.source.file("discover.py"))
+      .withMountedDirectory("/src", metadata)
+      .withExec(["python", "/discover.py", "/src"])
+      .stdout
+    JSON.decode(output) :: [{{workspace: String!, project: String!, schemes: [{{name: String!, plans: [String!]!}}!]!}}!]!
+  }
+
+  let schemesFor(ws: Workspace!, workspace: String!, project: String!): XcodeSchemes! {
+    let container = if (workspace == "") { project } else { workspace }
+    let match = discover(ws).filter { entry => entry.workspace == workspace and entry.project == project }
+    let schemes = match[0]!.schemes
+    XcodeSchemes(
+      names: schemes.map { s => s.name },
+      tool: self,
+      path: container,
+      definitions: schemes.map { s => [s.name] + s.plans },
     )
-  }
-
-  """
-  Discover tests in the compiled scheme. Each batch runs on a fresh simulator.
-  """
-  batches(ws: Workspace!): XcodeBatches! {
-    if (parallelism < 1) { raise "Set parallelism to a positive number." }
-    let compiled = products(ws)
-    let spec = single(compiled.glob("*.xctestrun"), "test run", "testPlan")
-    let runner = testWorkspace(compiled)
-      .withFile("run_tests.py", Dagger.currentModule.source.file("run_tests.py"))
-    let ids = runner
-      .withExec(["/usr/bin/python3", "run_tests.py", "discover", spec])
-      .file("tests.txt")
-      .contents
-      .split("\n")
-      .map { line => line.trimSpace }
-      .filter { line => line != "" }
-      .uniq
-      .sort
-    if (ids.length == 0) { raise "Xcode found no tests in the selected scheme and test plan." }
-    XcodeBatches(runner, spec, ids, parallelism)
-  }
-
-  """
-  Run every iOS batch and return its report, including reports from failed tests.
-  """
-  @cache(policy: FunctionCachePolicy.NEVER)
-  reports(ws: Workspace!): Directory! {
-    let groups = batches(ws)
-    let jobs = groups.names.map { name => groups.batch(name) }
-    jobs.{{name, report}}.reduce(Dagger.directory) { output, job =>
-      output.withDirectory(job.name, job.report)
-    }
   }
 
   """

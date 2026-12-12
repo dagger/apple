@@ -53,7 +53,7 @@ def simulator(mode, spec, *tests):
             )
             return
         if not tests:
-            sys.exit("Refusing to run a batch without test identifiers")
+            sys.exit("No tests selected")
         status = run_tests([*command, *(f"-only-testing:{test}" for test in tests)])
         if mode == "check":
             if status:
