@@ -1,0 +1,121 @@
+"""
+Xcode workspaces keyed by their .xcworkspace paths.
+"""
+type XcodeWorkspaces @collection {
+  paths: [String!]! @keys
+  let tool: Xcode!
+
+  """
+  Select a workspace by its source path.
+  """
+  workspace(path: String!): XcodeWorkspace! @get {
+    XcodeWorkspace(path: path, tool: tool)
+  }
+}
+
+"""
+A workspace and the projects it references.
+"""
+type XcodeWorkspace {
+  path: String!
+  let tool: Xcode!
+
+  """
+  Projects referenced by this workspace, including projects in groups.
+  """
+  projects(ws: Workspace!): XcodeProjects! {
+    tool.projectsFor(ws, path)
+  }
+
+  """
+  Schemes shared in the workspace itself. Member projects expose their own schemes.
+  """
+  schemes(ws: Workspace!): XcodeSchemes! { tool.schemesFor(ws, path, "") }
+}
+
+"""
+Xcode projects keyed by their .xcodeproj paths.
+"""
+type XcodeProjects @collection {
+  paths: [String!]! @keys
+  let tool: Xcode!
+  let workspace: String!
+
+  """
+  Select a project by its source path.
+  """
+  project(path: String!): XcodeProject! @get {
+    XcodeProject(path: path, tool: tool, workspace: workspace)
+  }
+}
+
+"""
+An Xcode project, either standalone or in a workspace.
+"""
+type XcodeProject {
+  path: String!
+  let tool: Xcode!
+  let workspace: String!
+
+  """
+  Shared schemes. In a workspace, Xcode builds them with the workspace dependencies.
+  """
+  schemes(ws: Workspace!): XcodeSchemes! { tool.schemesFor(ws, workspace, path) }
+
+  """
+  Ask Xcode for the targets in this project. This starts a Mac VM if needed.
+  """
+  targets(ws: Workspace!): XcodeTargets! {
+    let source = tool.source(ws)
+    let listing = tool
+      .forWorkspace(ws)
+      .machine
+      .withDirectory("src", source)
+      .withWorkdir("src")
+      .withExec(["/usr/bin/xcodebuild", "-list", "-json", "-project", path])
+      .stdout
+    let info = JSON.decode(listing) :: {{project: {{targets: [String!]!}}!}}!
+    XcodeTargets(names: info.project.targets, tool: tool, path: path)
+  }
+}
+
+"""
+Targets keyed by the names returned by xcodebuild.
+"""
+type XcodeTargets @collection {
+  names: [String!]! @keys
+  let tool: Xcode!
+  let path: String!
+
+  """
+  Select a target by name.
+  """
+  target(name: String!): XcodeTarget! @get {
+    XcodeTarget(name: name, tool: tool, path: path)
+  }
+}
+
+"""
+A build target defined in an Xcode project.
+"""
+type XcodeTarget {
+  name: String!
+  let tool: Xcode!
+  let path: String!
+
+  """
+  Return Xcode's resolved build settings as JSON.
+  """
+  buildSettings(ws: Workspace!, configuration: String! = "Debug"): String! {
+    tool
+      .forWorkspace(ws)
+      .machine
+      .withDirectory("src", tool.source(ws))
+      .withWorkdir("src")
+      .withExec([
+        "/usr/bin/xcodebuild", "-showBuildSettings", "-json", "-project", path, "-target", name,
+        "-configuration", configuration,
+      ])
+      .stdout
+  }
+}

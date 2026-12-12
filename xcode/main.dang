@@ -1,0 +1,449 @@
+"""
+Build Xcode schemes and run test plans on iOS simulators.
+"""
+type Xcode {
+  let xcodeVersion: String! = ""
+  let arch: String! = ""
+  let macOSVersion: String! = ""
+  let parallelism: Int! = 2
+  let simulatorRuntimeVersion: String! = ""
+
+  new(
+    """
+    Exact Xcode release, for example 16.4. Overrides .xcode-version. The managed VM installs it on first use.
+    """
+    xcodeVersion: String! = "",
+    """
+    VM CPU architecture, for example arm64. Leave empty to accept any architecture.
+    """
+    arch: String! = "",
+    """
+    VM macOS version. Leave empty to accept any version.
+    """
+    macOSVersion: String! = "",
+    """
+    Maximum number of parallel iPhone simulators.
+    """
+    parallelism: Int! = 2,
+    """
+    iOS simulator runtime version. Leave empty to use the iOS SDK version from Xcode.
+    """
+    simulatorRuntimeVersion: String! = "",
+  ) {
+    self.xcodeVersion = xcodeVersion
+    self.arch = arch
+    self.macOSVersion = macOSVersion
+    self.parallelism = parallelism
+    self.simulatorRuntimeVersion = simulatorRuntimeVersion
+    self
+  }
+
+  let forWorkspace(ws: Workspace!): Xcode! {
+    if (xcodeVersion != "") { self } else {
+      let path = ws.findUp(".xcode-version")
+      if (path == null) { self } else {
+        Xcode(
+          xcodeVersion: ws.file(path!).contents.trimSpace,
+          arch: arch,
+          macOSVersion: macOSVersion,
+          parallelism: parallelism,
+          simulatorRuntimeVersion: simulatorRuntimeVersion,
+        )
+      }
+    }
+  }
+
+  let machine: MacContainer! {
+    if (xcodeVersion == "") { raise "Set xcodeVersion or add a .xcode-version file for workspace commands." }
+    Dagger.mac(arch: arch, macOSVersion: macOSVersion, xcodeVersion: xcodeVersion)
+  }
+
+  """
+  Standalone projects by source path. Projects in a workspace are under that workspace.
+  """
+  projects(ws: Workspace!): XcodeProjects! {
+    projectsFor(ws, "")
+  }
+
+  let projectsFor(ws: Workspace!, workspace: String!): XcodeProjects! {
+    let members = discover(ws).filter { entry => entry.workspace == workspace and entry.project != "" }
+    XcodeProjects(paths: members.map { entry => entry.project }, tool: self, workspace: workspace)
+  }
+
+  """
+  Xcode workspaces by source path. Excludes the internal workspace of each project.
+  """
+  workspaces(ws: Workspace!): XcodeWorkspaces! {
+    let roots = discover(ws).filter { entry => entry.project == "" }
+    XcodeWorkspaces(paths: roots.map { entry => entry.workspace }, tool: self)
+  }
+
+  let excludes: [String!]! {
+    [".git", ".dagger-xcode-build", "**/xcuserdata", "**/DerivedData", "**/*.xcresult", "dagger.toml", "dagger.lock"]
+  }
+
+  let source(ws: Workspace!): Directory! {
+    ws.directory(".", gitignore: true, exclude: excludes)
+  }
+
+  # Only the project metadata affects discovery. Listing checks needs no Mac.
+  let discover(ws: Workspace!): [{{workspace: String!, project: String!, schemes: [{{name: String!, plans: [String!]!}}!]!}}!]! {
+    let metadata = ws.directory(".", gitignore: true, exclude: excludes, include: [
+      "**/*.xcodeproj/project.pbxproj", "**/*.xcworkspace/contents.xcworkspacedata",
+      "**/xcshareddata/xcschemes/*.xcscheme",
+    ])
+    let output = Dagger
+      .container
+      .from("python:3.12-alpine")
+      .withFile("/discover.py", Dagger.currentModule.source.file("discover.py"))
+      .withMountedDirectory("/src", metadata)
+      .withExec(["python", "/discover.py", "/src"])
+      .stdout
+    JSON.decode(output) :: [{{workspace: String!, project: String!, schemes: [{{name: String!, plans: [String!]!}}!]!}}!]!
+  }
+
+  let schemesFor(ws: Workspace!, workspace: String!, project: String!): XcodeSchemes! {
+    let container = if (workspace == "") { project } else { workspace }
+    let match = discover(ws).filter { entry => entry.workspace == workspace and entry.project == project }
+    let schemes = match[0]!.schemes
+    XcodeSchemes(
+      names: schemes.map { s => s.name },
+      tool: self,
+      path: container,
+      definitions: schemes.map { s => [s.name] + s.plans },
+    )
+  }
+
+  """
+  Build the shared scheme and return its build products.
+  """
+  build(
+    """
+    Source directory with the Xcode project or workspace.
+    """
+    source: Directory!,
+    """
+    Path to the .xcodeproj or .xcworkspace, relative to source.
+    """
+    project: String!,
+    """
+    Name of the shared Xcode scheme.
+    """
+    scheme: String!,
+    """
+    Xcode destination, for example platform=macOS.
+    """
+    destination: String!,
+  ): Directory! {
+    buildProducts(source, project, scheme, destination, "build")
+  }
+
+  """
+  Compile tests and return the products with the .xctestrun file.
+  """
+  buildForTesting(
+    """
+    Source directory with the Xcode project or workspace.
+    """
+    source: Directory!,
+    """
+    Path to the .xcodeproj or .xcworkspace, relative to source.
+    """
+    project: String!,
+    """
+    Name of the shared Xcode scheme.
+    """
+    scheme: String!,
+    """
+    Xcode destination, for example platform=macOS.
+    """
+    destination: String!,
+  ): Directory! {
+    buildProducts(source, project, scheme, destination, "build-for-testing")
+  }
+
+  """
+  List the tests in the compiled products as JSON.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  enumerateTests(
+    """
+    Build products from buildForTesting.
+    """
+    products: Directory!,
+    """
+    Path to the .xctestrun file, relative to products.
+    """
+    xctestrun: String!,
+    """
+    Xcode destination compatible with the build products.
+    """
+    destination: String!,
+  ): File! {
+    testWorkspace(products, destination)
+      .withExec(
+        testCommand(xctestrun, destination) + [
+          "-enumerate-tests", "-test-enumeration-format", "json",
+          "-test-enumeration-output-path", "tests.json",
+        ],
+        noCache: true,
+      )
+      .file("tests.json")
+  }
+
+  """
+  Run compiled tests and return the result bundle. An empty list runs all tests.
+  Fail the call if any test fails. Use testRun to keep the report after a failure.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  test(
+    """
+    Build products from buildForTesting.
+    """
+    products: Directory!,
+    """
+    Path to the .xctestrun file, relative to products.
+    """
+    xctestrun: String!,
+    """
+    Xcode destination compatible with the build products.
+    """
+    destination: String!,
+    """
+    Test identifiers from enumerateTests. Leave empty to run all tests.
+    """
+    onlyTesting: [String!]! = [],
+  ): Directory! {
+    let run = testRun(products, xctestrun, destination, onlyTesting)
+    checkXcodeExit(run.exitCode)
+    run.bundle
+  }
+
+  """
+  Run compiled tests and return a report for success or failure.
+  Export artifacts to get the exit code, build log, and any result bundle that Xcode produced.
+  Use cases to inspect individual test outcomes when they are available.
+  """
+  @cache(policy: FunctionCachePolicy.NEVER)
+  testRun(
+    """
+    Build products from buildForTesting.
+    """
+    products: Directory!,
+    """
+    Path to the .xctestrun file, relative to products.
+    """
+    xctestrun: String!,
+    """
+    Xcode destination compatible with the build products.
+    """
+    destination: String!,
+    """
+    Test identifiers from enumerateTests. Leave empty to run all tests.
+    """
+    onlyTesting: [String!]! = [],
+  ): XcodeTestRun! {
+    let filters = onlyTesting.map { testID => "-only-testing:" + testID }
+    let report = testWorkspace(products, destination)
+      .withExec(
+        ["/usr/bin/python3", "run_tests.py"] + testCommand(xctestrun, destination) + filters,
+        noCache: true,
+      )
+      .directory("report")
+    XcodeTestRun(report)
+  }
+
+  """
+  Read a report saved from testRun.artifacts without running Xcode again.
+  """
+  readTestRun(
+    """
+    Directory exported from testRun.artifacts.
+    """
+    artifacts: Directory!,
+  ): XcodeTestRun! {
+    XcodeTestRun(artifacts)
+  }
+
+  let buildProducts(
+    source: Directory!,
+    project: String!,
+    scheme: String!,
+    destination: String!,
+    action: String!,
+    options: [String!]! = ["CODE_SIGNING_ALLOWED=NO"],
+  ): Directory! {
+    let projectFlag = if (project.hasSuffix(".xcworkspace")) { "-workspace" } else { "-project" }
+    let sdk = if (destination == "generic/platform=iOS Simulator") { ["-sdk", "iphonesimulator"] } else { [] }
+    machine
+      .withDirectory("src", source)
+      .withWorkdir("src")
+      .withExec([
+        "/usr/bin/xcodebuild", action, projectFlag, project, "-scheme", scheme,
+        "-destination", destination, "-derivedDataPath", ".dagger-xcode-build",
+      ] + sdk + options)
+      .directory(".dagger-xcode-build/Build/Products")
+  }
+
+  let testWorkspace(products: Directory!, destination: String!): MacContainer! {
+    let runner = machine.withFile(
+      "run_tests.py",
+      Dagger.currentModule.source.file("run_tests.py"),
+    )
+    let base = if (destination.split(",").map { item => item.trimSpace }.contains("platform=iOS Simulator")) {
+      # Retain only the runtime setup. Stage the compiled tests after this step.
+      runner.withSystemExec(
+        ["/usr/bin/env", "HOME=/var/root", "/usr/bin/python3", "run_tests.py", "prepare", simulatorRuntimeVersion],
+        disableDaggerInDagger: true,
+      )
+    } else { runner }
+    base.withDirectory("products", products)
+  }
+
+  let testCommand(xctestrun: String!, destination: String!): [String!]! {
+    [
+      "/usr/bin/xcodebuild", "test-without-building", "-xctestrun", "products/" + xctestrun,
+      "-destination", destination,
+    ]
+  }
+}
+
+"""
+Results from a single invocation of xcodebuild, including unsuccessful invocations.
+"""
+type XcodeTestRun {
+  """
+  Report directory with the exit code, log, and any result bundle and case records.
+  """
+  artifacts: Directory!
+
+  new(
+    """
+    Report directory produced by testRun.
+    """
+    artifacts: Directory!,
+  ) {
+    self.artifacts = artifacts
+    self
+  }
+
+  """
+  Exit status from xcodebuild. Zero indicates success.
+  """
+  exitCode: Int! { artifacts.file("exit-code").contents.trimSpace.toInt }
+
+  """
+  Read the Xcode result bundle. Fails if Xcode did not write a bundle.
+  """
+  bundle: Directory! { artifacts.directory("Tests.xcresult") }
+
+  """
+  Combined output from xcodebuild. It can also contain errors from xcresulttool.
+  """
+  log: File! { artifacts.file("xcodebuild.log") }
+
+  """
+  Fail the check if xcodebuild returned a nonzero exit status.
+  """
+  requireSuccess: Void @check {
+    checkXcodeExit(exitCode)
+  }
+
+  """
+  Read the collection of test outcomes. Fails if the report has no case records.
+  """
+  cases: XcodeCases! {
+    if (!artifacts.entries.contains("cases.jsonl")) {
+      raise "Xcode did not produce individual test results. Export artifacts to inspect the log and any result bundle."
+    }
+    XcodeCases(artifacts.file("cases.jsonl"))
+  }
+}
+
+"""
+Test identifiers and outcomes from xcresulttool. Use keys to list the identifiers and get to read one test. A repeated test can have several outcomes.
+"""
+type XcodeCases @collection {
+  let rows: [[String!]!]!
+
+  """
+  Test identifiers recorded in this run.
+  """
+  identifiers: [String!]! @keys
+
+  new(
+    """
+    The cases.jsonl file from a test run report.
+    """
+    records: File!,
+  ) {
+    self.rows = records.contents.split("\n").filter { line => line != "" }.map { line => JSON.decode(line) :: [String!]! }
+    self.identifiers = self.rows.map { row => row[0] ?? "" }
+    self
+  }
+
+  """
+  Read outcomes for one recorded test. Fails if the identifier is unknown.
+  """
+  result(
+    """
+    A test identifier from this collection.
+    """
+    identifier: String!,
+  ): XcodeCase! @get {
+    let match = rows.filter { row => row[0] == identifier }
+    if (match.length == 0) {
+      raise "Unknown test identifier " + identifier
+    }
+    let row = match[0] ?? []
+    XcodeCase(identifier, row.dropFirst(1))
+  }
+}
+
+"""
+Outcomes for one test in an Xcode test run.
+"""
+type XcodeCase {
+  """
+  The test identifier reported by Xcode.
+  """
+  identifier: String!
+
+  """
+  One outcome for each recorded run of this test.
+  """
+  outcomes: [String!]!
+
+  new(
+    """
+    The test identifier reported by Xcode.
+    """
+    identifier: String!,
+    """
+    Outcomes reported for this identifier.
+    """
+    outcomes: [String!]!,
+  ) {
+    self.identifier = identifier
+    self.outcomes = outcomes
+    self
+  }
+
+  """
+  Check that each outcome is Passed, Skipped, or Expected Failure.
+  """
+  passed: Void @check {
+    let failures = outcomes.filter { s => s != "Passed" and s != "Skipped" and s != "Expected Failure" }
+    if (failures.length > 0) {
+      raise identifier + ": " + failures.join(", ")
+    }
+    null
+  }
+}
+
+let checkXcodeExit(code: Int!): Void {
+  if (code != 0) {
+    raise "xcodebuild exited with status " + toString(code) + ". Read log or export artifacts for the result bundle."
+  }
+  null
+}
