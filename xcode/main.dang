@@ -10,7 +10,7 @@ type Xcode {
 
   new(
     """
-    Exact Xcode version installed in the VM, for example 16.4. Workspace commands can read .xcode-version.
+    Exact Xcode release, for example 16.4. Overrides .xcode-version. The managed VM installs it on first use.
     """
     xcodeVersion: String! = "",
     """

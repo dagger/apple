@@ -5,25 +5,24 @@ Xcode. Dagger exposes one build check per shared scheme and one test check
 per plan. It runs the tests in parallel on iPhone simulators.
 
 **Preview.** Use the [native Mac CLI and engine](#build-the-preview).
-The module needs a [Mac VM with Xcode](#set-up-the-mac).
+The [Mac provider](#set-up-the-mac) installs Xcode on first use.
 The full simulator run still needs verification with Xcode 16.4.
 
 ## Test your project
 
 Run these commands from the source root. Commit your shared schemes and
-test plans. Set the exact Xcode version available on the Mac VM.
+test plans. Select an exact Xcode release. This example uses 16.4.
 
 ```sh
 dagger install github.com/dagger/apple/xcode@xcode-dev
-dagger module settings xcode xcode-version 16.4
+test -f .xcode-version || echo 16.4 > .xcode-version
 dagger check --xcode -l
 dagger check --xcode
 ```
 
-Workspace commands can also read the Xcode version from `.xcode-version`.
-Put the version on one line in the source root. The `xcodeVersion` module
-setting takes precedence. Calls that take a source or products directory
-directly use the `xcodeVersion` setting.
+If your project already has a `.xcode-version` file, keep it. To override
+the file, run `dagger module settings xcode xcode-version 16.4`. Use this
+setting for calls that take a source or products directory directly.
 
 Listing checks reads the project files and shared schemes without starting
 a Mac. Running the checks requires a Mac. A failed build or test returns a
@@ -53,13 +52,13 @@ again. A scheme with inline test targets has a plan named `default`. A
 build-only scheme has no test check.
 
 The module prepares an iOS simulator runtime when it first lists or runs
-compiled tests. Listing projects and schemes, building a scheme, and compiling
-tests use the base Xcode VM. The module uses an installed runtime that matches
+compiled tests. Building a scheme and compiling tests use the base Xcode VM.
+The module uses an installed runtime that matches
 the Xcode iOS SDK version, or downloads that version from Apple. To select a
 different version, run `dagger module settings xcode simulator-runtime-version 18.5`
 with the required version. Dagger can reuse the snapshot for later test runs.
-The managed default Mac grants root access. For a custom Mac, use a provider
-that supports snapshots and set `allowRoot = true`.
+The default provider allows this setup. For a custom VM configuration,
+enable snapshots and set `allowRoot = true` for `withSystemExec`.
 
 The default is two simulators per plan. To use one simulator per plan,
 run `dagger module settings xcode parallelism 1`.
@@ -115,28 +114,24 @@ screenshots to `attachments/`. For extraction errors, read `xcresulttool.log`.
 
 ## Set up the Mac
 
-If your team supplies a configured Mac, use its [SSH alias](https://github.com/dagger/dagger/blob/shykes/native-macos-prototype/examples/native-mac/README.md#use-a-remote-vm-host)
-with `export DAGGER_MAC_HOST=studio`. Replace `studio` with your alias.
-Then skip to the version check below. For a local VM, use an Apple silicon Mac.
+For local use, run the checks on an Apple silicon Mac. The first run can
+download a macOS image (about 18 GiB for Sequoia) and several GiB for Xcode.
+Review the license prompt. [Xcodes](https://github.com/XcodesOrg/xcodes)
+may ask you to sign in to Apple. Dagger installs Xcode in the VM and saves
+a snapshot. You do not need to install Xcode on the host.
 
-The VM needs its own Xcode installation. On the Mac that runs the VMs,
-follow the [Xcode setup instructions](https://github.com/dagger/dagger/blob/shykes/native-macos-prototype/docs/design/native-macos.md#xcode-setup).
-For the example, supply the Xcode 16.4 archive and iOS 18.5 simulator disk
-image. Set the installer paths, checksums, and license authorization in
-`~/.config/dagger/config.toml` on that Mac. Keep these settings out of the
-project.
-
-Check the VM before running the suite. The first run downloads the macOS
-image (about 18 GiB for Sequoia), installs Xcode and the simulator runtime,
-and saves a VM snapshot. Later runs can reuse it.
+For a [remote VM host](https://github.com/dagger/dagger/blob/shykes/native-macos-prototype/examples/native-mac/README.md#use-a-remote-vm-host)
+or CI, run this command once in a terminal on that Mac with the account
+that runs the VMs. Leave `DAGGER_MAC_HOST` unset for this step.
 
 ```sh
-dagger -m core api call mac --xcode-version=16.4 \
+dagger --progress=tty -m core api call mac --xcode-version=16.4 \
   with-exec --args=/usr/bin/xcodebuild,-version stdout
 ```
 
-If Dagger reports that the image does not provide Xcode, check the version
-and the `[machines.xcode]` settings on the VM host.
+On your laptop, set `DAGGER_MAC_HOST` to the SSH alias for the remote Mac.
+See [Xcode setup](https://github.com/dagger/dagger/blob/shykes/native-macos-prototype/docs/design/native-macos.md#xcode-setup)
+for supported versions and how to supply your own installers.
 
 ## Build the preview
 
