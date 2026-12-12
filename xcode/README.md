@@ -116,9 +116,14 @@ screenshots to `attachments/`. For extraction errors, read `xcresulttool.log`.
 
 For local use, run the checks on an Apple silicon Mac. The first run can
 download a macOS image (about 18 GiB for Sequoia) and several GiB for Xcode.
-Review the license prompt. [Xcodes](https://github.com/XcodesOrg/xcodes)
-may ask you to sign in to Apple. Dagger installs Xcode in the VM and saves
-a snapshot. You do not need to install Xcode on the host.
+
+1. Review the Xcode license in Dagger. Press `y` to accept or `n` to cancel.
+2. If the archive is missing, Dagger opens [Apple Developer](https://developer.apple.com/download/all/) in your browser. Sign in and find the requested Xcode version with the hammer icon. Select **View Details**. Save the `.xip` file in `~/Downloads` with its original name, such as `Xcode_16.4.xip`.
+3. Leave the archive unopened. Dagger verifies it and installs Xcode in the VM. It saves a snapshot for later runs.
+
+If you already have the archive in Downloads, Dagger skips the browser.
+You do not need to install Xcode on the host or enter your Apple password
+in the terminal.
 
 For a [remote VM host](https://github.com/dagger/dagger/blob/shykes/native-macos-prototype/examples/native-mac/README.md#use-a-remote-vm-host)
 or CI, run this command once in a terminal on that Mac with the account
