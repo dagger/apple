@@ -7,28 +7,71 @@ import subprocess
 import sys
 from pathlib import Path
 
+XCRUN = "/usr/bin/xcrun"
+XCODEBUILD = "/usr/bin/xcodebuild"
+SIMCTL = [XCRUN, "simctl"]
 
-def iphone(runtimes):
-    ios = [rt for rt in runtimes if rt["isAvailable"] and rt["platform"] == "iOS"]
-    if not ios:
-        sys.exit("The selected Xcode has no available iOS simulator runtime")
-    runtime = max(ios, key=lambda rt: tuple(map(int, rt["version"].split("."))))
+
+def runtime_version(version):
+    if version:
+        return version
+    return subprocess.check_output(
+        [XCRUN, "--sdk", "iphoneos", "--show-sdk-version"], text=True
+    ).strip()
+
+
+def version_parts(version):
+    parts = tuple(map(int, version.split(".")))
+    return parts + (0,) * (3 - len(parts))
+
+
+def available_runtime(version):
+    expected = version_parts(version)
+    listing = json.loads(subprocess.check_output([*SIMCTL, "list", "runtimes", "-j"]))
+    return next(
+        (
+            runtime
+            for runtime in listing["runtimes"]
+            if runtime["isAvailable"]
+            and runtime["platform"] == "iOS"
+            and version_parts(runtime["version"]) == expected
+        ),
+        None,
+    )
+
+
+def prepare_runtime(version):
+    version = runtime_version(version)
+    if available_runtime(version) is not None:
+        return
+    subprocess.run(
+        [XCODEBUILD, "-downloadPlatform", "iOS", "-buildVersion", version],
+        check=True,
+        stdin=subprocess.DEVNULL,
+    )
+    if available_runtime(version) is None:
+        sys.exit(f"Xcode did not install an available iOS {version} simulator runtime")
+
+
+def iphone(version):
+    version = runtime_version(version)
+    runtime = available_runtime(version)
+    if runtime is None:
+        sys.exit(f"The selected Xcode has no available iOS {version} simulator runtime")
     for device in runtime["supportedDeviceTypes"]:
         if device["name"].startswith("iPhone"):
             return device["identifier"], runtime["identifier"]
     sys.exit(f"No iPhone device type for {runtime['name']}")
 
 
-def simulator(mode, spec, *tests):
-    simctl = ["/usr/bin/xcrun", "simctl"]
-    runtimes = json.loads(subprocess.check_output([*simctl, "list", "runtimes", "-j"]))
-    device, runtime = iphone(runtimes["runtimes"])
+def simulator(mode, spec, version, *tests):
+    device, runtime = iphone(version)
     udid = subprocess.check_output(
-        [*simctl, "create", "Dagger", device, runtime], text=True
+        [*SIMCTL, "create", "Dagger", device, runtime], text=True
     ).strip()
     try:
         command = [
-            "/usr/bin/xcodebuild",
+            XCODEBUILD,
             "test-without-building",
             "-xctestrun",
             str(Path("products") / spec),
@@ -64,7 +107,7 @@ def simulator(mode, spec, *tests):
     finally:
         # A private VM is discarded after the command. Keep the test status
         # and diagnostics even when CoreSimulator fails during cleanup.
-        subprocess.run([*simctl, "delete", udid], check=False)
+        subprocess.run([*SIMCTL, "delete", udid], check=False)
 
 
 def collect_cases(nodes, cases):
@@ -101,7 +144,7 @@ def run_tests(command):
 
 
 def inspect_bundle(report, bundle):
-    tool = ["/usr/bin/xcrun", "xcresulttool"]
+    tool = [XCRUN, "xcresulttool"]
     with (
         (report / "tests.json").open("wb") as output,
         (report / "xcresulttool.log").open("wb") as log,
@@ -156,7 +199,9 @@ def inspect_bundle(report, bundle):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] in ("discover", "check", "report"):
+    if sys.argv[1] == "prepare":
+        prepare_runtime(sys.argv[2])
+    elif sys.argv[1] in ("discover", "check", "report"):
         simulator(*sys.argv[1:])
     else:
         run_tests(sys.argv[1:])

@@ -5,13 +5,13 @@ Xcode. Dagger exposes one build check per shared scheme and one test check
 per plan. It runs the tests in parallel on iPhone simulators.
 
 **Preview.** Use the [native Mac CLI and engine](#build-the-preview).
-The module needs a [Mac VM with Xcode and an iOS runtime](#set-up-the-mac).
+The module needs a [Mac VM with Xcode](#set-up-the-mac).
 The full simulator run still needs verification with Xcode 16.4.
 
 ## Test your project
 
 Run these commands from the source root. Commit your shared schemes and
-test plans. Use the exact Xcode version available on the Mac VM.
+test plans. Set the exact Xcode version available on the Mac VM.
 
 ```sh
 dagger install github.com/dagger/apple/xcode@xcode-dev
@@ -19,6 +19,11 @@ dagger module settings xcode xcode-version 16.4
 dagger check --xcode -l
 dagger check --xcode
 ```
+
+Workspace commands can also read the Xcode version from `.xcode-version`.
+Put the version on one line in the source root. The `xcodeVersion` module
+setting takes precedence. Calls that take a source or products directory
+directly use the `xcodeVersion` setting.
 
 Listing checks reads the project files and shared schemes without starting
 a Mac. Running the checks requires a Mac. A failed build or test returns a
@@ -46,6 +51,15 @@ Dagger compiles each selected test plan with `build-for-testing`. It can
 reuse the compiled products on later runs. The selected tests always run
 again. A scheme with inline test targets has a plan named `default`. A
 build-only scheme has no test check.
+
+The module prepares an iOS simulator runtime when it first lists or runs
+compiled tests. Listing projects and schemes, building a scheme, and compiling
+tests use the base Xcode VM. The module uses an installed runtime that matches
+the Xcode iOS SDK version, or downloads that version from Apple. To select a
+different version, run `dagger module settings xcode simulator-runtime-version 18.5`
+with the required version. Dagger can reuse the snapshot for later test runs.
+The managed default Mac grants root access. For a custom Mac, use a provider
+that supports snapshots and set `allowRoot = true`.
 
 The default is two simulators per plan. To use one simulator per plan,
 run `dagger module settings xcode parallelism 1`.

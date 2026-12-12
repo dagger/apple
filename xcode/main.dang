@@ -2,16 +2,17 @@
 Build Xcode schemes and run test plans on iOS simulators.
 """
 type Xcode {
-  let xcodeVersion: String!
+  let xcodeVersion: String! = ""
   let arch: String! = ""
   let macOSVersion: String! = ""
   let parallelism: Int! = 2
+  let simulatorRuntimeVersion: String! = ""
 
   new(
     """
-    Exact Xcode version installed in the VM, for example 16.4.
+    Exact Xcode version installed in the VM, for example 16.4. Workspace commands can read .xcode-version.
     """
-    xcodeVersion: String!,
+    xcodeVersion: String! = "",
     """
     VM CPU architecture, for example arm64. Leave empty to accept any architecture.
     """
@@ -24,15 +25,36 @@ type Xcode {
     Maximum number of parallel iPhone simulators.
     """
     parallelism: Int! = 2,
+    """
+    iOS simulator runtime version. Leave empty to use the iOS SDK version from Xcode.
+    """
+    simulatorRuntimeVersion: String! = "",
   ) {
     self.xcodeVersion = xcodeVersion
     self.arch = arch
     self.macOSVersion = macOSVersion
     self.parallelism = parallelism
+    self.simulatorRuntimeVersion = simulatorRuntimeVersion
     self
   }
 
+  let forWorkspace(ws: Workspace!): Xcode! {
+    if (xcodeVersion != "") { self } else {
+      let path = ws.findUp(".xcode-version")
+      if (path == null) { self } else {
+        Xcode(
+          xcodeVersion: ws.file(path!).contents.trimSpace,
+          arch: arch,
+          macOSVersion: macOSVersion,
+          parallelism: parallelism,
+          simulatorRuntimeVersion: simulatorRuntimeVersion,
+        )
+      }
+    }
+  }
+
   let machine: MacContainer! {
+    if (xcodeVersion == "") { raise "Set xcodeVersion or add a .xcode-version file for workspace commands." }
     Dagger.mac(arch: arch, macOSVersion: macOSVersion, xcodeVersion: xcodeVersion)
   }
 
@@ -158,7 +180,7 @@ type Xcode {
     """
     destination: String!,
   ): File! {
-    testWorkspace(products)
+    testWorkspace(products, destination)
       .withExec(
         testCommand(xctestrun, destination) + [
           "-enumerate-tests", "-test-enumeration-format", "json",
@@ -222,8 +244,7 @@ type Xcode {
     onlyTesting: [String!]! = [],
   ): XcodeTestRun! {
     let filters = onlyTesting.map { testID => "-only-testing:" + testID }
-    let report = testWorkspace(products)
-      .withFile("run_tests.py", Dagger.currentModule.source.file("run_tests.py"))
+    let report = testWorkspace(products, destination)
       .withExec(
         ["/usr/bin/python3", "run_tests.py"] + testCommand(xctestrun, destination) + filters,
         noCache: true,
@@ -253,18 +274,30 @@ type Xcode {
     options: [String!]! = ["CODE_SIGNING_ALLOWED=NO"],
   ): Directory! {
     let projectFlag = if (project.hasSuffix(".xcworkspace")) { "-workspace" } else { "-project" }
+    let sdk = if (destination == "generic/platform=iOS Simulator") { ["-sdk", "iphonesimulator"] } else { [] }
     machine
       .withDirectory("src", source)
       .withWorkdir("src")
       .withExec([
         "/usr/bin/xcodebuild", action, projectFlag, project, "-scheme", scheme,
         "-destination", destination, "-derivedDataPath", ".dagger-xcode-build",
-      ] + options)
+      ] + sdk + options)
       .directory(".dagger-xcode-build/Build/Products")
   }
 
-  let testWorkspace(products: Directory!): MacContainer! {
-    machine.withDirectory("products", products)
+  let testWorkspace(products: Directory!, destination: String!): MacContainer! {
+    let runner = machine.withFile(
+      "run_tests.py",
+      Dagger.currentModule.source.file("run_tests.py"),
+    )
+    let base = if (destination.split(",").map { item => item.trimSpace }.contains("platform=iOS Simulator")) {
+      # Retain only the runtime setup. Stage the compiled tests after this step.
+      runner.withSystemExec(
+        ["/usr/bin/env", "HOME=/var/root", "/usr/bin/python3", "run_tests.py", "prepare", simulatorRuntimeVersion],
+        disableDaggerInDagger: true,
+      )
+    } else { runner }
+    base.withDirectory("products", products)
   }
 
   let testCommand(xctestrun: String!, destination: String!): [String!]! {

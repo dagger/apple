@@ -68,6 +68,7 @@ type XcodeProject {
   targets(ws: Workspace!): XcodeTargets! {
     let source = tool.source(ws)
     let listing = tool
+      .forWorkspace(ws)
       .machine
       .withDirectory("src", source)
       .withWorkdir("src")
@@ -107,6 +108,7 @@ type XcodeTarget {
   """
   buildSettings(ws: Workspace!, configuration: String! = "Debug"): String! {
     tool
+      .forWorkspace(ws)
       .machine
       .withDirectory("src", tool.source(ws))
       .withWorkdir("src")

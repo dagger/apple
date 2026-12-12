@@ -29,7 +29,7 @@ type XcodeScheme {
   Build this scheme for iOS Simulator and return the products.
   """
   products(ws: Workspace!): Directory! {
-    tool.buildProducts(
+    tool.forWorkspace(ws).buildProducts(
       tool.source(ws),
       path,
       name,
@@ -58,7 +58,7 @@ type XcodeScheme {
 
   let compile(ws: Workspace!, plan: String!): Directory! {
     let flags = if (plans[0] == "") { [] } else { ["-testPlan", plan] }
-    tool.buildProducts(
+    tool.forWorkspace(ws).buildProducts(
       tool.source(ws),
       path,
       name,
@@ -97,10 +97,7 @@ type XcodeTestPlan {
   products(ws: Workspace!): Directory! { scheme.compile(ws, name) }
 
   let runner(ws: Workspace!): MacContainer! {
-    scheme
-      .tool
-      .testWorkspace(products(ws))
-      .withFile("run_tests.py", Dagger.currentModule.source.file("run_tests.py"))
+    scheme.tool.forWorkspace(ws).testWorkspace(products(ws), "platform=iOS Simulator")
   }
 
   let spec(ws: Workspace!): String! {
@@ -114,7 +111,7 @@ type XcodeTestPlan {
   """
   identifiers(ws: Workspace!): [String!]! {
     runner(ws)
-      .withExec(["/usr/bin/python3", "run_tests.py", "discover", spec(ws)])
+      .withExec(["/usr/bin/python3", "run_tests.py", "discover", spec(ws), scheme.tool.simulatorRuntimeVersion])
       .file("tests.txt")
       .contents
       .split("\n")
@@ -131,7 +128,7 @@ type XcodeTestPlan {
     if (ids.length == 0) { raise "Xcode found no tests in " + scheme.name + " / " + name }
     let starts = ids.takeFirst(limit)
     let base = runner(ws)
-    let command = ["/usr/bin/python3", "run_tests.py", mode, spec(ws)]
+    let command = ["/usr/bin/python3", "run_tests.py", mode, spec(ws), scheme.tool.simulatorRuntimeVersion]
     starts.map { unused, i =>
       let start = i * ids.length / starts.length
       let end = (i + 1) * ids.length / starts.length
